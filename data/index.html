@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="nl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ESP32 garagedeur</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, sans-serif; }
+    body {
+      margin: 0; min-height: 100vh; padding: 24px;
+      display: grid; place-items: center;
+      background: #121212; color: #f5f5f5;
+    }
+    main {
+      width: 100%; max-width: 380px; padding: 24px;
+      border-radius: 16px; background: #1e1e1e;
+      box-shadow: 0 8px 24px #0006;
+    }
+    h1 { text-align: center; font-size: 1.4rem; }
+    fieldset { border: 0; margin: 0 0 16px; padding: 0; }
+    legend { font-size: .85rem; color: #aaa; margin-bottom: 6px; }
+    label { display: block; font-size: .9rem; margin: 10px 0 4px; color: #ccc; }
+    input {
+      width: 100%; padding: 12px; border-radius: 8px; border: 1px solid #444;
+      background: #2c2c2c; color: #f5f5f5; font-size: 1rem;
+    }
+    #pairCode { letter-spacing: .25em; text-align: center; font-weight: 600; }
+    #adminCodeDisplay {
+      font-size: 2rem; letter-spacing: .35em; text-align: center;
+      padding: 16px; margin: 12px 0; border-radius: 12px;
+      background: #2c2c2c; font-weight: 700;
+    }
+    #adminPanel[hidden], #pairPanel[hidden] { display: none; }
+    #status {
+      padding: 12px; margin: 16px 0; border-radius: 8px;
+      text-align: center; background: #2c2c2c; overflow-wrap: anywhere;
+    }
+    #status.ok { background: #1b4332; color: #95d5b2; }
+    #status.err { background: #590d22; color: #ffccd5; }
+    button {
+      width: 100%; padding: 16px; margin: 8px 0;
+      border: 0; border-radius: 12px; font-size: 1.1rem;
+      font-weight: 600; color: white; cursor: pointer;
+    }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    #connectBtn { background: #2563eb; }
+    #pairBtn { background: #7c3aed; }
+    #port1Btn { background: #16a34a; }
+    #port2Btn { background: #2563eb; }
+    .hint { font-size: .8rem; color: #888; margin-top: 12px; line-height: 1.4; }
+    .hint strong { color: #bbb; }
+    .adminLink {
+      display: block;
+      margin-top: 20px;
+      color: #777;
+      font-size: .8rem;
+      text-align: center;
+      text-decoration: none;
+    }
+    .adminLink:hover { color: #aaa; }
+    #adminBackLink { margin-top: 18px; }
+    #clearLocalDataBtn { background: #7f1d1d; }
+    #clearDevicesBtn { background: #991b1b; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 id="pageTitle">ESP32 garagedeur</h1>
+    <div id="status" role="status">Niet verbonden</div>
+
+    <fieldset id="settingsPanel">
+      <legend>Verbinding</legend>
+      <label for="baseUrl">Adres ESP32</label>
+      <input id="baseUrl" type="url" inputmode="url" autocomplete="off"
+             placeholder="https://esp32-garage.local">
+      <label for="apiToken" id="apiTokenLabel">Beheerderssleutel</label>
+      <input id="apiToken" type="password" autocomplete="current-password"
+             placeholder="Voer de beheerderssleutel in">
+    </fieldset>
+
+    <fieldset id="adminPanel" hidden>
+      <legend>Beheerder — nieuwe telefoon</legend>
+      <button type="button" id="genPairBtn">Koppelcode genereren (10 min)</button>
+      <div id="adminCodeDisplay" hidden aria-live="polite"></div>
+      <p class="hint" style="margin-top:8px">Geef deze code in op de nieuwe telefoon onder «Koppelen».</p>
+      <button type="button" id="clearDevicesBtn">Alle gekoppelde apparaten wissen</button>
+    </fieldset>
+
+    <fieldset id="localDataPanel">
+      <legend>Deze telefoon</legend>
+      <button type="button" id="clearLocalDataBtn">Lokale gegevens op deze telefoon wissen</button>
+    </fieldset>
+
+    <fieldset id="pairPanel">
+      <legend>Nieuwe telefoon</legend>
+      <label for="pairCode">Koppelcode van beheerder</label>
+      <input id="pairCode" type="text" inputmode="numeric" pattern="[0-9]{6}"
+             maxlength="6" autocomplete="one-time-code" placeholder="000000">
+      <button type="button" id="pairBtn">Koppelen</button>
+    </fieldset>
+
+    <button type="button" id="connectBtn">Verbinden</button>
+    <button type="button" id="port1Btn" disabled>Poort 1 — drukknop</button>
+    <button type="button" id="port2Btn" disabled>Poort 2 — drukknop</button>
+    <a class="adminLink" id="adminLink" href="/admin">Beheerderspagina</a>
+    <a class="adminLink" id="adminBackLink" href="/" hidden>Terug naar eenvoudige pagina</a>
+
+    <p class="hint">
+      <strong>HTTPS:</strong> bij de eerste keer waarschuwt de browser voor het certificaat —
+      kies «Geavanceerd» → «Doorgaan» (zelf-ondertekend, normaal thuis).
+      De sleutel blijft alleen op je telefoon staan.
+    </p>
+  </main>
+
+  <script>
+    const statusEl = document.getElementById("status");
+    const baseUrlEl = document.getElementById("baseUrl");
+    const apiTokenEl = document.getElementById("apiToken");
+    const pairCodeEl = document.getElementById("pairCode");
+    const connectBtn = document.getElementById("connectBtn");
+    const pairBtn = document.getElementById("pairBtn");
+    const genPairBtn = document.getElementById("genPairBtn");
+    const clearDevicesBtn = document.getElementById("clearDevicesBtn");
+    const clearLocalDataBtn = document.getElementById("clearLocalDataBtn");
+    const adminPanel = document.getElementById("adminPanel");
+    const localDataPanel = document.getElementById("localDataPanel");
+    const adminCodeDisplay = document.getElementById("adminCodeDisplay");
+    const port1Btn = document.getElementById("port1Btn");
+    const port2Btn = document.getElementById("port2Btn");
+    const settingsPanel = document.getElementById("settingsPanel");
+    const pairPanel = document.getElementById("pairPanel");
+    const adminLink = document.getElementById("adminLink");
+    const adminBackLink = document.getElementById("adminBackLink");
+    const pageTitle = document.getElementById("pageTitle");
+    const apiTokenLabel = document.getElementById("apiTokenLabel");
+    const adminMode = location.pathname === "/admin";
+
+    let baseUrl = "";
+    let apiToken = "";
+    let connected = false;
+    let isAdmin = false;
+
+    function defaultBaseUrl() {
+      if (location.protocol.startsWith("http") && location.host) {
+        return location.origin;
+      }
+      return localStorage.getItem("garageBaseUrl") || "https://esp32-garage.local";
+    }
+
+    baseUrlEl.value = defaultBaseUrl();
+    apiTokenEl.value = adminMode
+      ? (localStorage.getItem("garageAdminToken")
+         || localStorage.getItem("garageApiToken")
+         || "")
+      : (localStorage.getItem("garageApiToken") || "");
+
+    function setStatus(message, type = "") {
+      statusEl.textContent = message;
+      statusEl.className = type;
+    }
+
+    function applyPageMode() {
+      if (adminMode) {
+        pageTitle.textContent = "Beheerderspagina";
+        settingsPanel.hidden = false;
+        apiTokenLabel.hidden = false;
+        apiTokenEl.hidden = false;
+        baseUrlEl.hidden = false;
+        baseUrlEl.previousElementSibling.hidden = false;
+        pairPanel.hidden = true;
+        port1Btn.hidden = true;
+        port2Btn.hidden = true;
+        adminLink.hidden = true;
+        adminBackLink.hidden = false;
+        adminPanel.hidden = true;
+        localDataPanel.hidden = false;
+        connectBtn.hidden = false;
+      } else {
+        pageTitle.textContent = "ESP32 garagedeur";
+        settingsPanel.hidden = true;
+        pairPanel.hidden = false;
+        port1Btn.hidden = false;
+        port2Btn.hidden = false;
+        adminLink.hidden = false;
+        adminBackLink.hidden = true;
+        adminPanel.hidden = true;
+        localDataPanel.hidden = true;
+      }
+    }
+
+    applyPageMode();
+
+    function setConnected(ok) {
+      connected = ok;
+      port1Btn.disabled = !ok;
+      port2Btn.disabled = !ok;
+      connectBtn.hidden = ok;
+    }
+
+    function normalizeBase(url) {
+      return url.replace(/\/+$/, "");
+    }
+
+    async function api(path, options = {}) {
+      const headers = { ...(options.headers || {}) };
+      const useAuth = options.auth !== false;
+      if (useAuth) {
+        headers["X-Garage-Token"] = apiToken;
+      }
+      if (options.body !== undefined) {
+        headers["Content-Type"] = "text/plain; charset=utf-8";
+      }
+      const res = await fetch(normalizeBase(baseUrl) + path, { ...options, headers });
+      const text = await res.text();
+      let data = null;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        data = { raw: text };
+      }
+      if (!res.ok) {
+        const err = new Error((data && data.error) || res.statusText);
+        err.status = res.status;
+        throw err;
+      }
+      return data;
+    }
+
+    function persistSettings() {
+      localStorage.setItem("garageBaseUrl", baseUrl);
+      if (!adminMode) {
+        localStorage.setItem("garageApiToken", apiToken);
+      }
+    }
+
+    function readSettingsFromForm() {
+      baseUrl = normalizeBase(baseUrlEl.value.trim());
+      if (adminMode) {
+        apiToken = apiTokenEl.value.trim();
+      } else {
+        apiToken = apiTokenEl.value.trim();
+      }
+      if (!baseUrl) {
+        setStatus("Vul het adres van de ESP32 in.", "err");
+        return false;
+      }
+      return true;
+    }
+
+    async function connect() {
+      if (!readSettingsFromForm()) return;
+      if (!apiToken) {
+        setStatus("Koppel met een code van de beheerder, of vul de beheerderssleutel in.", "err");
+        return;
+      }
+
+      persistSettings();
+      connectBtn.disabled = true;
+      setStatus("Verbinding testen...");
+
+      try {
+        const st = await api("/api/status");
+        setConnected(true);
+        isAdmin = st && st.role === "admin";
+        setStatus("Verbonden", "ok");
+        if (adminMode) {
+          if (isAdmin) {
+            localStorage.setItem("garageAdminToken", apiToken);
+          }
+          adminPanel.hidden = !isAdmin;
+          setStatus(isAdmin ? "Beheerder verbonden" : "Geen beheerderssleutel", isAdmin ? "ok" : "err");
+        } else {
+          pairPanel.hidden = true;
+          adminPanel.hidden = true;
+        }
+        if (location.origin === baseUrl && !isAdmin && !adminMode) {
+          settingsPanel.hidden = true;
+        }
+      } catch (err) {
+        console.error(err);
+        setConnected(false);
+        isAdmin = false;
+        adminPanel.hidden = true;
+        if (!adminMode) {
+          pairPanel.hidden = false;
+        }
+        let msg = "Verbinden mislukt";
+        if (err.status === 401) {
+          msg = "Ongeldige API-sleutel";
+        } else if (err.message === "Failed to fetch") {
+          msg = "Geen bereik — zelfde WiFi? Certificaat geaccepteerd? Probeer https://IP uit Serial";
+        } else {
+          msg += " — " + err.message;
+        }
+        setStatus(msg, "err");
+      } finally {
+        connectBtn.disabled = false;
+      }
+    }
+
+    async function pairDevice() {
+      if (!readSettingsFromForm()) return;
+      const code = pairCodeEl.value.trim();
+      if (!/^\d{6}$/.test(code)) {
+        setStatus("Koppelcode moet 6 cijfers zijn.", "err");
+        return;
+      }
+
+      pairBtn.disabled = true;
+      setStatus("Koppelen...");
+
+      try {
+        const data = await api("/api/pair", { method: "POST", body: code, auth: false });
+        apiToken = data.token;
+        apiTokenEl.value = apiToken;
+        persistSettings();
+        pairCodeEl.value = "";
+        setStatus("Gekoppeld — API-sleutel opgeslagen op deze telefoon.", "ok");
+        pairPanel.hidden = true;
+        await connect();
+      } catch (err) {
+        console.error(err);
+        const map = {
+          invalid_code: "Code onjuist of verlopen — vraag nieuwe code aan beheerder",
+          rate_limited: "Even wachten en opnieuw proberen",
+          token_slots_full: "Maximaal aantal telefoons bereikt",
+        };
+        setStatus(map[err.message] || "Koppelen mislukt", "err");
+      } finally {
+        pairBtn.disabled = false;
+      }
+    }
+
+    async function sendCommand(command, pressedButton) {
+      if (!connected) {
+        setStatus("Eerst verbinden.", "err");
+        return;
+      }
+      pressedButton.disabled = true;
+      try {
+        await api("/api/cmd", { method: "POST", body: command });
+        setStatus("Puls verstuurd: " + command.replace("POORT", "Poort "), "ok");
+      } catch (err) {
+        console.error(err);
+        setStatus(err.status === 401 ? "API-sleutel geweigerd" : "Fout: " + err.message, "err");
+        setConnected(false);
+      } finally {
+        pressedButton.disabled = !connected;
+      }
+    }
+
+    async function startPairingAsAdmin() {
+      if (!connected || !isAdmin) {
+        setStatus("Eerst verbinden met de beheerderssleutel.", "err");
+        return;
+      }
+      genPairBtn.disabled = true;
+      try {
+        const data = await api("/api/pairing/start", { method: "POST", body: "" });
+        adminCodeDisplay.hidden = false;
+        adminCodeDisplay.textContent = data.code;
+        const min = Math.round((data.expires_in || 600) / 60);
+        setStatus("Koppelcode actief — " + min + " min geldig", "ok");
+      } catch (err) {
+        console.error(err);
+        setStatus(err.message === "admin_required"
+          ? "Alleen beheerderssleutel kan codes genereren"
+          : "Code genereren mislukt", "err");
+      } finally {
+        genPairBtn.disabled = false;
+      }
+    }
+
+    connectBtn.addEventListener("click", connect);
+    pairBtn.addEventListener("click", pairDevice);
+    genPairBtn.addEventListener("click", startPairingAsAdmin);
+    clearDevicesBtn.addEventListener("click", async () => {
+      if (!connected || !isAdmin) {
+        setStatus("Eerst verbinden met de beheerderssleutel.", "err");
+        return;
+      }
+      if (!confirm("Alle gekoppelde apparaten op de ESP32 wissen?")) {
+        return;
+      }
+      clearDevicesBtn.disabled = true;
+      try {
+        const data = await api("/api/devices/reset", { method: "POST", body: "" });
+        setStatus(`${data.removed} gekoppelde apparaat(en) gewist`, "ok");
+      } catch (err) {
+        console.error(err);
+        setStatus(err.message === "admin_required"
+          ? "Alleen de beheerderssleutel kan apparaten wissen"
+          : "Apparaten wissen mislukt", "err");
+      } finally {
+        clearDevicesBtn.disabled = false;
+      }
+    });
+    clearLocalDataBtn.addEventListener("click", async () => {
+      if (!confirm("Alle opgeslagen koppelingsgegevens en voorkeursinstellingen op deze telefoon wissen?")) {
+        return;
+      }
+      if (apiToken) {
+        try {
+          await api("/api/local-data/reset", { method: "POST", body: "" });
+        } catch (err) {
+          console.error("Lokale resettrace mislukt:", err);
+        }
+      }
+      localStorage.removeItem("garageBaseUrl");
+      localStorage.removeItem("garageApiToken");
+      localStorage.removeItem("garageAdminToken");
+      location.href = "/";
+    });
+    port1Btn.addEventListener("click", () => sendCommand("POORT1", port1Btn));
+    port2Btn.addEventListener("click", () => sendCommand("POORT2", port2Btn));
+
+    if (location.origin === normalizeBase(baseUrlEl.value) && apiTokenEl.value) {
+      connect();
+    }
+  </script>
+</body>
+</html>
